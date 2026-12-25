@@ -39,6 +39,8 @@ return [
         'provider' => env('CRICKET_PROVIDER', 'local'),
         'local_url' => env('CRICKET_LOCAL_URL', 'http://127.0.0.1:6020'),
         'api_key' => env('CRICKET_API_KEY'),
+        'stats_secret' => env('STATS_SECRET'),
+        'refresh_cooldown' => env('CRICKET_REFRESH_COOLDOWN', 300),
         'ttl' => [
             'current_matches' => env('CRICKET_PROVIDER', 'local') === 'local' ? 10 : 900,
             'match_detail' => env('CRICKET_PROVIDER', 'local') === 'local' ? 10 : 1800,

@@ -1,8 +1,11 @@
 import re
+import os
+import hmac
 import html
 import time
 import json
 import asyncio
+from datetime import datetime, timezone
 from typing import List, Optional, Dict, Any
 
 import httpx
@@ -25,6 +28,60 @@ INVALID_MATCH_ID = "invalid score id"
 
 # In-memory simple cache
 _CACHE: Dict[str, Dict[str, Any]] = {}
+
+# In-memory daily API hit stats (keyed by UTC date YYYY-MM-DD)
+_SERVER_STARTED_AT = datetime.now(timezone.utc)
+_SERVER_STARTED_TS = time.time()
+_DAILY_STATS: Dict[str, Dict[str, Any]] = {}
+_STATS_EXCLUDED_PATHS = {"/stats", "/docs", "/openapi.json", "/favicon.ico"}
+
+
+def _utc_today() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _get_day_bucket(day: str) -> Dict[str, Any]:
+    bucket = _DAILY_STATS.get(day)
+    if bucket is None:
+        bucket = {
+            "date": day,
+            "incoming_hits": 0,
+            "incoming_by_route": {},
+            "upstream_hits": 0,
+            "upstream_by_target": {},
+            "last_hit_at": None,
+        }
+        _DAILY_STATS[day] = bucket
+        # Keep only the latest 30 days in memory
+        if len(_DAILY_STATS) > 30:
+            for old_key in sorted(_DAILY_STATS.keys())[:-30]:
+                _DAILY_STATS.pop(old_key, None)
+    return bucket
+
+
+def _normalize_route(path: str) -> str:
+    for prefix in ("/match/", "/scorecard/", "/player/"):
+        if path.startswith(prefix):
+            return f"{prefix}{{id}}"
+    return path
+
+
+def record_incoming_hit(path: str):
+    if path in _STATS_EXCLUDED_PATHS:
+        return
+    bucket = _get_day_bucket(_utc_today())
+    route = _normalize_route(path)
+    bucket["incoming_hits"] += 1
+    bucket["incoming_by_route"][route] = bucket["incoming_by_route"].get(route, 0) + 1
+    bucket["last_hit_at"] = datetime.now(timezone.utc).isoformat()
+
+
+def record_upstream_hit(target: str):
+    bucket = _get_day_bucket(_utc_today())
+    bucket["upstream_hits"] += 1
+    bucket["upstream_by_target"][target] = bucket["upstream_by_target"].get(target, 0) + 1
+    bucket["last_hit_at"] = datetime.now(timezone.utc).isoformat()
+
 
 def get_cached(key: str, ttl: int):
     entry = _CACHE.get(key)
@@ -96,6 +153,7 @@ app.add_middleware(
 
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
+    record_incoming_hit(request.url.path)
     response = await call_next(request)
     response.headers["Cache-Control"] = (
         "no-store, no-cache, must-revalidate, "
@@ -173,6 +231,7 @@ class ScoreService:
 
         try:
             url = f"https://www.cricbuzz.com/live-cricket-scores/{match_id}?_={time.time_ns()}"
+            record_upstream_hit("score")
 
             async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
                 response = await client.get(url, headers=cls.HEADERS)
@@ -344,6 +403,7 @@ class ScoreService:
         try:
             url_live = f"https://www.cricbuzz.com/cricket-match/live-scores?_={time.time_ns()}"
             url_recent = f"https://www.cricbuzz.com/cricket-match/live-scores/recent-matches?_={time.time_ns()}"
+            record_upstream_hit("matches_list")
 
             async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
                 resps = await asyncio.gather(
@@ -432,6 +492,7 @@ class ScoreService:
 
         try:
             url = f"https://www.cricbuzz.com/cricket-news?_={time.time_ns()}"
+            record_upstream_hit("news")
             async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
                 response = await client.get(url, headers=cls.HEADERS)
                 response.raise_for_status()
@@ -479,6 +540,7 @@ class ScoreService:
 
         try:
             url = f"https://www.cricbuzz.com/live-cricket-scorecard/{match_id}?_={time.time_ns()}"
+            record_upstream_hit("scorecard")
             async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
                 response = await client.get(url, headers=cls.HEADERS)
                 response.raise_for_status()
@@ -686,6 +748,7 @@ class ScoreService:
         try:
             slug = re.sub(r"[^a-zA-Z0-9]+", "-", name.lower()).strip("-") if name else ""
             url = f"https://www.cricbuzz.com/profiles/{player_id}/{slug}" if slug else f"https://www.cricbuzz.com/profiles/{player_id}"
+            record_upstream_hit("player")
 
             async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
                 response = await client.get(url, headers=cls.HEADERS)
@@ -817,6 +880,47 @@ async def get_scorecard(match_id: str):
 @app.get("/player/{player_id}")
 async def get_player(player_id: str, name: str = Query("")):
     return await ScoreService.fetch_player_profile(player_id, name)
+
+
+@app.get("/stats")
+async def get_stats(
+    request: Request,
+    key: str = Query(""),
+    date: Optional[str] = Query(None),
+):
+    secret = os.getenv("STATS_SECRET", "")
+    provided = request.headers.get("X-Stats-Key") or key
+    if not secret or not provided or not hmac.compare_digest(secret, provided):
+        return JSONResponse(status_code=403, content={"status": "error", "message": "forbidden"})
+
+    target_date = date if (date and re.match(r"^\d{4}-\d{2}-\d{2}$", date)) else _utc_today()
+    today_stats = _DAILY_STATS.get(target_date, {
+        "date": target_date,
+        "incoming_hits": 0,
+        "incoming_by_route": {},
+        "upstream_hits": 0,
+        "upstream_by_target": {},
+        "last_hit_at": None,
+    })
+
+    recent_days = [
+        {
+            "date": d,
+            "incoming_hits": _DAILY_STATS[d]["incoming_hits"],
+            "upstream_hits": _DAILY_STATS[d]["upstream_hits"],
+        }
+        for d in sorted(_DAILY_STATS.keys(), reverse=True)[:7]
+    ]
+
+    return {
+        "status": "success",
+        "timezone": "UTC",
+        "started_at": _SERVER_STARTED_AT.isoformat(),
+        "uptime_seconds": int(time.time() - _SERVER_STARTED_TS),
+        "cache_entries": len(_CACHE),
+        "stats": today_stats,
+        "recent_days": recent_days,
+    }
 
 
 @app.get("/docs", include_in_schema=False)

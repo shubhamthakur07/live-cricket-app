@@ -82,6 +82,19 @@ class MatchesController extends Controller
         return response()->json(['valid' => $valid]);
     }
 
+    public function stats(Request $request, CricketDataService $cricket): JsonResponse
+    {
+        $secret = (string) config('services.cricket.stats_secret', '');
+        $provided = (string) ($request->header('X-Stats-Key') ?: $request->query('key', ''));
+
+        if ($secret === '' || $provided === '' || !hash_equals($secret, $provided)) {
+            return response()->json(['error' => 'Forbidden'], 403);
+        }
+
+        $date = $request->query('date');
+        return response()->json($cricket->getApiStats(is_string($date) ? $date : null));
+    }
+
     /**
      * Look up a player by WhatsApp / Phone Number or Name (CricHeroes feature).
      */

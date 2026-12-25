@@ -24,3 +24,4 @@ Route::post('/posts/{id}/comments', [MatchPostController::class, 'addComment'])-
 
 Route::get('/player/{playerId}', [MatchesController::class, 'player'])->name('api.player');
 Route::get('/validate-key', [MatchesController::class, 'validateKey'])->name('api.validate-key');
+Route::get('/stats', [MatchesController::class, 'stats'])->name('api.stats');
